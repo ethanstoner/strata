@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 
 use strata_server::index::Index;
-use strata_server::routes::{build_router_with_cache_dir, with_static_files};
+use strata_server::routes::{build_router_with_cache_dir, local_only, with_static_files};
 
 #[derive(Parser)]
 #[command(name = "strata-server")]
@@ -40,8 +40,8 @@ async fn main() -> anyhow::Result<()> {
     let index = Index::open(&cli.index)?;
 
     let scan_result = strata_dicom::scan::scan_directory(&cli.data_dir)?;
+    index.replace_all(&scan_result.series)?;
     for series in &scan_result.series {
-        index.insert_series(series)?;
         println!(
             "indexed series {} ({} slices, modality={}, hu_calibrated={}, spacing_mm={:?})",
             series.series_uid,
@@ -77,6 +77,10 @@ async fn main() -> anyhow::Result<()> {
         println!("serving static files from {}", dist_dir.display());
     } else {
         println!("web/dist not found; serving API only, no static frontend");
+    }
+
+    if cli.addr.ip().is_loopback() {
+        router = local_only(router);
     }
 
     println!("listening on http://{}", cli.addr);

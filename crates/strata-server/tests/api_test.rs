@@ -8,7 +8,7 @@ use tower::ServiceExt;
 use strata_dicom::meta::SliceMeta;
 use strata_dicom::series::SeriesManifest;
 use strata_server::index::Index;
-use strata_server::routes::build_router;
+use strata_server::routes::{build_router, local_only};
 
 /// Built by hand rather than importing strata-dicom's fixture builder, which
 /// lives under that crate's own tests/ and isn't importable from here.
@@ -344,4 +344,31 @@ async fn series_detail_includes_depths_in_ordinal_order() {
     assert_eq!(json["spacing_mm"], 5.0);
     assert_eq!(json["pixel_spacing"], serde_json::json!([0.7, 0.7]));
     assert_eq!(json["slice_thickness"], 5.0);
+}
+
+/// DNS rebinding: a web page whose domain resolves to 127.0.0.1 reaches this
+/// server with its own name in `Host`, and must not get patient data back.
+#[tokio::test]
+async fn only_local_host_names_are_answered() {
+    for (host, expected) in [
+        ("127.0.0.1:8080", StatusCode::OK),
+        ("localhost:8080", StatusCode::OK),
+        ("[::1]:8080", StatusCode::OK),
+        ("evil.example:8080", StatusCode::FORBIDDEN),
+        ("127.0.0.1.evil.example", StatusCode::FORBIDDEN),
+        ("localhost@evil.example", StatusCode::FORBIDDEN),
+        ("192.168.1.5:8080", StatusCode::FORBIDDEN),
+    ] {
+        let response = local_only(app_with(&[make_manifest(true)]))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/series")
+                    .header("host", host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "Host: {host}");
+    }
 }

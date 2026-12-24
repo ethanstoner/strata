@@ -116,6 +116,18 @@ impl Index {
         Ok(Index { conn })
     }
 
+    /// Makes the index hold exactly `series`. A series left over from an
+    /// earlier run, possibly with another `--data-dir`, must not stay listed:
+    /// it could be another patient, or point at files that are gone.
+    pub fn replace_all(&self, series: &[SeriesManifest]) -> Result<()> {
+        self.conn
+            .execute_batch("DELETE FROM slices; DELETE FROM series;")?;
+        for manifest in series {
+            self.insert_series(manifest)?;
+        }
+        Ok(())
+    }
+
     /// Idempotent: replaces any existing series with the same `series_uid`
     /// rather than duplicating it. `slices` are persisted with an `ordinal`
     /// equal to their index in `manifest.slices`, which `SeriesManifest`
@@ -401,6 +413,21 @@ mod tests {
         let list = idx.list_series().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].slice_count, 3);
+    }
+
+    #[test]
+    fn replace_all_drops_series_from_an_earlier_run() {
+        let idx = Index::open_in_memory().unwrap();
+        idx.insert_series(&make_manifest(true)).unwrap();
+
+        let mut other = make_manifest(true);
+        other.series_uid = "SERIES2".to_string();
+        idx.replace_all(&[other]).unwrap();
+
+        let list = idx.list_series().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].series_uid, "SERIES2");
+        assert!(idx.slice_path("SERIES1", 0).unwrap().is_none());
     }
 
     #[test]

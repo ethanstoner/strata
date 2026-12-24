@@ -1,9 +1,13 @@
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{FromRef, Path as AxumPath, Query, State};
+use axum::extract::{FromRef, Path as AxumPath, Query, Request, State};
+use axum::http::header::HOST;
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -96,6 +100,36 @@ fn build_router_with_disk_cache(index: SharedIndex, disk_cache: DiskCache) -> Ro
 /// taking precedence via fallback.
 pub fn with_static_files(router: Router, dist_dir: &Path) -> Router {
     router.fallback_service(ServeDir::new(dist_dir))
+}
+
+/// Refuses requests whose `Host` is not this machine. Binding to loopback is
+/// not enough on its own: a web page can point its own domain name at
+/// 127.0.0.1 (DNS rebinding), after which the browser treats this API as
+/// same-origin and lets the page read patient data.
+pub fn local_only(router: Router) -> Router {
+    router.layer(middleware::from_fn(
+        |request: Request, next: Next| async move {
+            let host = request
+                .headers()
+                .get(HOST)
+                .and_then(|h| h.to_str().ok())
+                .or_else(|| request.uri().authority().map(|a| a.as_str()));
+            if host.is_some_and(is_local_host) {
+                next.run(request).await
+            } else {
+                (StatusCode::FORBIDDEN, "strata only answers to localhost").into_response()
+            }
+        },
+    ))
+}
+
+fn is_local_host(host: &str) -> bool {
+    let Ok(authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    let name = authority.host().trim_matches(['[', ']']);
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Any index/database failure becomes a 500; unknown-resource cases are
