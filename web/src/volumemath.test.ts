@@ -16,6 +16,7 @@ import {
   DEFAULT_HU_RANGE,
   DEFAULT_LEVEL_BUDGET_BYTES,
   type HuRange,
+  cameraBasis,
 } from "./volumemath";
 
 describe("normalizeHU / denormalizeHU", () => {
@@ -244,5 +245,38 @@ describe("chooseDefaultLevel", () => {
 
   it("falls back to the lightest level (3) when nothing fits the budget", () => {
     expect(chooseDefaultLevel(512, 512, 1026, 0)).toBe(3);
+  });
+});
+
+describe("cameraBasis", () => {
+  // -0 and 0 are the same direction.
+  const rounded = (v: { x: number; y: number; z: number }) =>
+    [v.x, v.y, v.z].map((n) => Math.round(n * 1e6) / 1e6 + 0);
+
+  it("shows an axial stack like the 2D slice when looking from the feet", () => {
+    // Slices are stacked towards +z (the head), so the feet are at -z.
+    const { right, up } = cameraBasis({ x: 0, y: 0, z: -2 });
+    expect(rounded(right)).toEqual([1, 0, 0]); // columns run left to right
+    expect(rounded(up)).toEqual([0, -1, 0]); // rows run top to bottom
+  });
+
+  it("swaps left and right when looking from the head", () => {
+    expect(rounded(cameraBasis({ x: 0, y: 0, z: 2 }).right)).toEqual([-1, 0, 0]);
+  });
+
+  it("is never a mirror image", () => {
+    for (const position of [
+      { x: 1, y: 0.5, z: 2 },
+      { x: -2, y: -1, z: 0.3 },
+      { x: 0.1, y: 1.9, z: -0.1 },
+    ]) {
+      const { right: r, up: u, forward: f } = cameraBasis(position);
+      const rightCrossUp = {
+        x: r.y * u.z - r.z * u.y,
+        y: r.z * u.x - r.x * u.z,
+        z: r.x * u.y - r.y * u.x,
+      };
+      expect(rightCrossUp.x * f.x + rightCrossUp.y * f.y + rightCrossUp.z * f.z).toBeCloseTo(-1);
+    }
   });
 });

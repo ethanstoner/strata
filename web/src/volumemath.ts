@@ -67,6 +67,36 @@ export function physicalExtent(
   return { x: px / max, y: py / max, z: pz / max };
 }
 
+export interface CameraBasis {
+  right: Extent;
+  up: Extent;
+  forward: Extent;
+}
+
+/**
+ * Screen axes for a camera at `position` looking at the origin.
+ *
+ * Volume space is right-handed: x along the image columns, y along its rows
+ * (downwards on a slice), z along the slice normal. Screen-up is therefore -y,
+ * and `right` x `up` must point back at the viewer. If it points away, the
+ * picture is a mirror image: the patient's left and right are swapped, which
+ * nothing else on screen would reveal.
+ */
+export function cameraBasis(position: Extent): CameraBasis {
+  const forward = unit({ x: -position.x, y: -position.y, z: -position.z });
+  const right = unit(cross(forward, { x: 0, y: -1, z: 0 }));
+  return { right, up: cross(right, forward), forward };
+}
+
+function cross(a: Extent, b: Extent): Extent {
+  return { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x };
+}
+
+function unit(a: Extent): Extent {
+  const length = Math.hypot(a.x, a.y, a.z) || 1;
+  return { x: a.x / length, y: a.y / length, z: a.z / length };
+}
+
 // Hard ceiling on the raymarch step count. Independent of how large the
 // volume's diagonal gets (a deep, high-res study can demand thousands of
 // steps per pixel), this keeps a single frame's worst-case cost bounded so a

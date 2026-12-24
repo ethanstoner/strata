@@ -12,6 +12,22 @@ export const PRESETS: Record<string, Window> = {
 };
 
 /**
+ * A window covering every value in the image. The presets are in Hounsfield
+ * Units, so they say nothing about an image that is not: an MR slice under the
+ * soft-tissue window can come out almost entirely white.
+ */
+export function fullRangeWindow(pixels: Int16Array): Window {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const v of pixels) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (pixels.length === 0) return { center: 0, width: 1 };
+  return { center: (min + max) / 2, width: Math.max(1, max - min) };
+}
+
+/**
  * Maps a Hounsfield Unit value through a radiology window to a 0-255 grey
  * level, clamping outside the window's floor/ceiling.
  */

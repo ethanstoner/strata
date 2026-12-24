@@ -1,3 +1,4 @@
+import { fitImage } from "./slicelayout";
 import type { Window } from "./windowing";
 
 const VERT_SRC = `#version 300 es
@@ -17,12 +18,14 @@ precision highp isampler2D;
 uniform isampler2D uSlice;
 uniform float uCenter;
 uniform float uWidth;
+uniform bool uInverted;
 in vec2 vUv;
 out vec4 frag;
 void main() {
   float hu = float(texture(uSlice, vUv).r);
   float safeWidth = uWidth <= 0.0 ? 1.0 : uWidth;
   float g = clamp((hu - (uCenter - safeWidth * 0.5)) / safeWidth, 0.0, 1.0);
+  if (uInverted) g = 1.0 - g;
   frag = vec4(g, g, g, 1.0);
 }
 `;
@@ -46,6 +49,9 @@ export class SliceView {
   private texture: WebGLTexture;
   private uCenterLoc: WebGLUniformLocation | null;
   private uWidthLoc: WebGLUniformLocation | null;
+  private uInvertedLoc: WebGLUniformLocation | null;
+  private inverted = false;
+  private pixelAspect = 1;
   private texRows = 0;
   private texCols = 0;
 
@@ -103,14 +109,33 @@ export class SliceView {
 
     this.uCenterLoc = gl.getUniformLocation(program, "uCenter");
     this.uWidthLoc = gl.getUniformLocation(program, "uWidth");
+    this.uInvertedLoc = gl.getUniformLocation(program, "uInverted");
     const uSliceLoc = gl.getUniformLocation(program, "uSlice");
     gl.useProgram(program);
     gl.uniform1i(uSliceLoc, 0);
   }
 
-  uploadSlice(pixels: Int16Array, rows: number, cols: number): void {
+  /** Forgets the current image, so the next render is blank. */
+  clear(): void {
+    this.texRows = 0;
+    this.texCols = 0;
+  }
+
+  /** `pixelAspect` is the physical height of a pixel divided by its width. */
+  uploadSlice(
+    pixels: Int16Array,
+    rows: number,
+    cols: number,
+    inverted: boolean,
+    pixelAspect: number
+  ): void {
     const gl = this.gl;
+    this.inverted = inverted;
+    this.pixelAspect = pixelAspect;
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    // Rows are 2-byte samples; the default alignment of 4 would reject or skew
+    // an image with an odd number of columns.
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
     if (rows === this.texRows && cols === this.texCols) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RED_INTEGER, gl.SHORT, pixels);
     } else {
@@ -154,24 +179,11 @@ export class SliceView {
 
     if (this.texCols === 0 || this.texRows === 0) return;
 
-    // Letterbox: keep the image's true aspect ratio inside the canvas
-    // rather than stretching to fill it.
-    const canvasAspect = canvas.width / canvas.height;
-    const imageAspect = this.texCols / this.texRows;
-    let vx = 0;
-    let vy = 0;
-    let vw = canvas.width;
-    let vh = canvas.height;
-    if (canvasAspect > imageAspect) {
-      vw = Math.round(canvas.height * imageAspect);
-      vx = Math.round((canvas.width - vw) / 2);
-    } else {
-      vh = Math.round(canvas.width / imageAspect);
-      vy = Math.round((canvas.height - vh) / 2);
-    }
-    gl.viewport(vx, vy, vw, vh);
+    const fit = fitImage(canvas.width, canvas.height, this.texCols, this.texRows, this.pixelAspect);
+    gl.viewport(fit.x, fit.y, fit.width, fit.height);
 
     gl.useProgram(this.program);
+    gl.uniform1i(this.uInvertedLoc, this.inverted ? 1 : 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.drawArrays(gl.TRIANGLES, 0, 6);

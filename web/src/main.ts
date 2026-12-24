@@ -1,6 +1,8 @@
-import { PRESETS, type Window } from "./windowing";
+import { PRESETS, fullRangeWindow, type Window } from "./windowing";
 import { fetchSeriesList, fetchSeriesDetail, fetchSlice, fetchVolume, ApiError } from "./api";
 import type { SeriesSummary, SeriesDetail, SliceData, VolumeData } from "./api";
+import { SliceCache } from "./slicecache";
+import { pixelAspectOf } from "./slicelayout";
 import { SliceView } from "./sliceview";
 import { VolumeView } from "./volumeview";
 import { buildTransferFunctionLUT, TRANSFER_PRESETS } from "./transferfunction";
@@ -88,9 +90,11 @@ try {
 
 let currentDetail: SeriesDetail | null = null;
 let currentOrdinal = 0;
-let currentWindow: Window = { ...PRESETS.softTissue };
-let sliceCache = new Map<number, SliceData>();
-let inFlight = new Map<number, Promise<SliceData>>();
+// Null until the first slice of an uncalibrated series says what range it covers.
+let currentWindow: Window | null = { ...PRESETS.softTissue };
+let slices: SliceCache | null = null;
+// Counts series selections, so that a slow answer to an earlier one is ignored.
+let seriesSelection = 0;
 const PREFETCH_RADIUS = 3;
 
 let mode: ViewMode = "slices";
@@ -110,25 +114,11 @@ let currentTfPreset = "bone";
 // before any volume has loaded.
 let currentVolumeRange: HuRange = DEFAULT_HU_RANGE;
 
-function loadSlice(seriesUid: string, ordinal: number): Promise<SliceData> {
-  const cached = sliceCache.get(ordinal);
-  if (cached) return Promise.resolve(cached);
-  const pending = inFlight.get(ordinal);
-  if (pending) return pending;
-  const p = fetchSlice(seriesUid, ordinal).then((data) => {
-    sliceCache.set(ordinal, data);
-    inFlight.delete(ordinal);
-    return data;
-  });
-  inFlight.set(ordinal, p);
-  return p;
-}
-
-function prefetchNeighbors(seriesUid: string, ordinal: number, total: number): void {
+function prefetchNeighbors(cache: SliceCache, ordinal: number, total: number): void {
   for (let d = 1; d <= PREFETCH_RADIUS; d++) {
     for (const n of [ordinal - d, ordinal + d]) {
-      if (n >= 0 && n < total && !sliceCache.has(n) && !inFlight.has(n)) {
-        loadSlice(seriesUid, n).catch(() => {
+      if (n >= 0 && n < total && !cache.has(n)) {
+        cache.load(n).catch(() => {
           /* prefetch failures are silent; the slice will be re-fetched on demand */
         });
       }
@@ -137,6 +127,10 @@ function prefetchNeighbors(seriesUid: string, ordinal: number, total: number): v
 }
 
 function updateWindowLabel(): void {
+  if (!currentWindow) {
+    windowLabel.textContent = "—";
+    return;
+  }
   windowLabel.textContent = `C ${Math.round(currentWindow.center)}  W ${Math.round(currentWindow.width)}`;
 }
 
@@ -159,15 +153,54 @@ function highlightActiveTfPreset(name: string | null): void {
   });
 }
 
+function showSeriesError(message: string): void {
+  seriesErrorEl.textContent = message;
+  seriesErrorEl.style.display = "block";
+}
+
 async function showSlice(ordinal: number): Promise<void> {
-  if (!currentDetail) return;
+  if (!currentDetail || !slices) return;
+  const detail = currentDetail;
+  const cache = slices;
   currentOrdinal = ordinal;
-  const data = await loadSlice(currentDetail.series_uid, ordinal);
-  view.uploadSlice(data.pixels, data.rows, data.cols);
+  // Responses can arrive out of order. Only the slice the user is on now may
+  // be drawn, or the image would not match the label.
+  const superseded = () => currentDetail !== detail || currentOrdinal !== ordinal;
+
+  let data: SliceData;
+  try {
+    data = await cache.load(ordinal);
+  } catch (err) {
+    if (superseded()) return;
+    console.error(err);
+    // Blank the view: the previous slice under this slice's label would look
+    // like a normal result.
+    view.clear();
+    view.render();
+    updateSliceLabel();
+    const reason = err instanceof ApiError ? err.message : "the request failed.";
+    showSeriesError(`Could not show slice ${ordinal + 1}: ${reason}`);
+    return;
+  }
+  if (superseded()) return;
+
+  seriesErrorEl.style.display = "none";
+  if (!currentWindow) {
+    currentWindow = fullRangeWindow(data.pixels);
+    updateWindowLabel();
+    volumeView.setWindow(currentWindow);
+  }
+  view.uploadSlice(
+    data.pixels,
+    data.rows,
+    data.cols,
+    data.inverted,
+    pixelAspectOf(detail.pixel_spacing)
+  );
   view.setWindow(currentWindow);
   view.render();
   updateSliceLabel();
-  prefetchNeighbors(currentDetail.series_uid, ordinal, currentDetail.slice_count);
+  prefetchNeighbors(cache, ordinal, detail.slice_count);
 }
 
 function buildPresetButtons(): void {
@@ -447,6 +480,9 @@ function setMode(next: ViewMode): void {
   volumeHint.style.display = mode === "volume" ? "block" : "none";
   updateWindowPresetsVisibility();
 
+  // A canvas has no size while hidden, so whatever was drawn then is lost.
+  if (mode === "slices") view.render();
+
   if (mode === "volume" && currentDetail) {
     const detail = currentDetail;
     const level =
@@ -458,14 +494,22 @@ function setMode(next: ViewMode): void {
 }
 
 async function loadSeries(seriesUid: string): Promise<void> {
+  const selection = ++seriesSelection;
   seriesErrorEl.style.display = "none";
   try {
     const detail = await fetchSeriesDetail(seriesUid);
+    if (selection !== seriesSelection) return;
     currentDetail = detail;
     currentOrdinal = 0;
-    sliceCache = new Map();
-    inFlight = new Map();
+    slices = new SliceCache((ordinal) => fetchSlice(seriesUid, ordinal));
     loadedVolume = null;
+    // Nothing of the previous series may stay on screen under this one's name.
+    view.clear();
+    view.render();
+    volumeView.clear();
+    volumeView.render();
+    volumeInfoLabel.textContent = "—";
+    volumeErrorEl.style.display = "none";
     // Orphan any volume fetch still in flight for the previous series: its
     // continuation sees it is no longer the current request and discards
     // the response rather than rendering it under this series' labels.
@@ -483,12 +527,13 @@ async function loadSeries(seriesUid: string): Promise<void> {
     renderWarnings(detail.warnings);
     renderLevelOptions();
 
-    currentWindow = { ...PRESETS.softTissue };
+    currentWindow = detail.hu_calibrated ? { ...PRESETS.softTissue } : null;
     highlightActivePreset(null);
     updateWindowLabel();
-    volumeView.setWindow(currentWindow);
+    if (currentWindow) volumeView.setWindow(currentWindow);
 
     await showSlice(0);
+    if (selection !== seriesSelection) return;
 
     if (mode === "volume") {
       const level = chooseDefaultLevel(detail.cols, detail.rows, detail.slice_count);
@@ -496,13 +541,15 @@ async function loadSeries(seriesUid: string): Promise<void> {
       volumeView.render();
     }
   } catch (err) {
+    if (selection !== seriesSelection) return;
     // Deliberately doesn't touch currentDetail/loadedVolume on failure: if a
     // series was already loaded, it stays on screen and usable, with only
-    // this banner reporting the new selection's failure.
+    // this banner reporting the new selection's failure. The dropdown goes
+    // back to it too, so that it names the patient being shown.
     console.error(err);
     const reason = err instanceof ApiError ? err.message : "Failed to load this series.";
-    seriesErrorEl.textContent = `Could not load series: ${reason}`;
-    seriesErrorEl.style.display = "block";
+    showSeriesError(`Could not load series: ${reason}`);
+    if (currentDetail) seriesSelect.value = currentDetail.series_uid;
     if (!currentDetail) {
       // Nothing has ever loaded: replace the (otherwise blank, unrendered)
       // canvas with the empty state rather than leaving it in the flow.
@@ -537,7 +584,7 @@ function wireInteractions(): void {
     lastY = ev.clientY;
   });
   window.addEventListener("mousemove", (ev) => {
-    if (!dragging) return;
+    if (!dragging || !currentWindow) return;
     const dx = ev.clientX - lastX;
     const dy = ev.clientY - lastY;
     lastX = ev.clientX;
@@ -580,7 +627,8 @@ function wireInteractions(): void {
     const dy = ev.clientY - orbitLastY;
     orbitLastX = ev.clientX;
     orbitLastY = ev.clientY;
-    volumeView.orbit(-dx * 0.008, dy * 0.008);
+    // The side facing the viewer follows the cursor.
+    volumeView.orbit(dx * 0.008, -dy * 0.008);
     volumeView.render();
   });
   window.addEventListener("mouseup", () => {

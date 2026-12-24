@@ -1,5 +1,14 @@
 import type { Window } from "./windowing";
-import { normalizeHU, physicalExtent, HU_MIN, HU_MAX, MAX_RAYMARCH_STEPS, type HuRange } from "./volumemath";
+import {
+  cameraBasis,
+  normalizeHU,
+  physicalExtent,
+  HU_MIN,
+  HU_MAX,
+  MAX_RAYMARCH_STEPS,
+  type Extent,
+  type HuRange,
+} from "./volumemath";
 import { floatToHalf } from "./float16";
 
 const VERT_SRC = `#version 300 es
@@ -56,7 +65,7 @@ out vec4 frag;
 // can approach but never exceed it.
 const int MAX_STEPS = 2048;
 
-vec3 gradientAt(vec3 tc) {
+vec3 normalAt(vec3 tc) {
   float dx = texture(uVolume, tc + vec3(uInvDim.x, 0.0, 0.0)).r
            - texture(uVolume, tc - vec3(uInvDim.x, 0.0, 0.0)).r;
   float dy = texture(uVolume, tc + vec3(0.0, uInvDim.y, 0.0)).r
@@ -66,7 +75,12 @@ vec3 gradientAt(vec3 tc) {
   // Density gradient points toward increasing HU; the outward surface
   // normal (toward decreasing density, e.g. bone -> soft tissue) is its
   // negation.
-  return -vec3(dx, dy, dz);
+  // Divide by the voxel size: with 5 mm slices and 0.7 mm pixels, a step
+  // along z covers seven times the distance.
+  vec3 g = -vec3(dx, dy, dz) / ((uBoxMax - uBoxMin) * uInvDim);
+  float len = length(g);
+  // No gradient, no surface: normalising it would give NaN.
+  return len > 0.0 ? g / len : vec3(0.0);
 }
 
 bool intersectBox(vec3 ro, vec3 rd, out float tNear, out float tFar) {
@@ -81,7 +95,8 @@ bool intersectBox(vec3 ro, vec3 rd, out float tNear, out float tFar) {
 }
 
 void main() {
-  vec2 ndc = vUv * 2.0 - 1.0;
+  // vUv.y runs down the screen; ndc.y runs up.
+  vec2 ndc = vec2(vUv.x * 2.0 - 1.0, 1.0 - vUv.y * 2.0);
   vec3 rayDir = normalize(
     uCameraForward
     + ndc.x * uTanHalfFov * uAspect * uCameraRight
@@ -117,7 +132,7 @@ void main() {
         vec4 tf = texture(uTransferFunction, vec2(n, 0.5));
         float aSample = tf.a * uOpacityScale;
         if (aSample > 0.001) {
-          vec3 normal = normalize(gradientAt(tc));
+          vec3 normal = normalAt(tc);
           vec3 viewDir = normalize(uCameraPos - pos);
           // Headlamp lighting: light travels with the camera, so the surface
           // always reads even from angles a fixed light would leave dark.
@@ -169,23 +184,6 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
   return shader;
 }
 
-interface Vec3 {
-  x: number;
-  y: number;
-  z: number;
-}
-
-function sub(a: Vec3, b: Vec3): Vec3 {
-  return { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z };
-}
-function cross(a: Vec3, b: Vec3): Vec3 {
-  return { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x };
-}
-function normalize(a: Vec3): Vec3 {
-  const len = Math.hypot(a.x, a.y, a.z) || 1;
-  return { x: a.x / len, y: a.y / len, z: a.z / len };
-}
-
 const MIN_ELEVATION = -Math.PI / 2 + 0.05;
 const MAX_ELEVATION = Math.PI / 2 - 0.05;
 
@@ -199,8 +197,8 @@ export class VolumeView {
   private dimX = 0;
   private dimY = 0;
   private dimZ = 0;
-  private boxMin: Vec3 = { x: -0.5, y: -0.5, z: -0.5 };
-  private boxMax: Vec3 = { x: 0.5, y: 0.5, z: 0.5 };
+  private boxMin: Extent = { x: -0.5, y: -0.5, z: -0.5 };
+  private boxMax: Extent = { x: 0.5, y: 0.5, z: 0.5 };
   private referenceStep = 1 / 256;
   // HU range the currently-uploaded volume texture was normalised with;
   // defaults to the fixed clinical range until a real volume is loaded.
@@ -367,6 +365,11 @@ export class VolumeView {
     this.referenceStep = diagonal / 256;
   }
 
+  /** Forgets the current volume, so the next render is blank. */
+  clear(): void {
+    this.dimX = 0;
+  }
+
   setTransferFunction(lut: Uint8Array): void {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.lutTexture);
@@ -414,7 +417,7 @@ export class VolumeView {
     this.distance = Math.min(10, Math.max(0.3, this.distance * factor));
   }
 
-  private cameraPosition(): Vec3 {
+  private cameraPosition(): Extent {
     return {
       x: this.distance * Math.cos(this.elevation) * Math.sin(this.azimuth),
       y: this.distance * Math.sin(this.elevation),
@@ -439,10 +442,7 @@ export class VolumeView {
     if (this.dimX === 0) return;
 
     const camPos = this.cameraPosition();
-    const forward = normalize(sub({ x: 0, y: 0, z: 0 }, camPos));
-    const worldUp: Vec3 = { x: 0, y: 1, z: 0 };
-    const right = normalize(cross(forward, worldUp));
-    const up = cross(right, forward);
+    const { right, up, forward } = cameraBasis(camPos);
 
     gl.useProgram(this.program);
     gl.activeTexture(gl.TEXTURE0);

@@ -41,6 +41,8 @@ export interface SliceData {
   rows: number;
   cols: number;
   huCalibrated: boolean;
+  /** MONOCHROME1: low values are displayed bright. */
+  inverted: boolean;
   pixels: Int16Array;
 }
 
@@ -120,6 +122,7 @@ export async function fetchSlice(seriesUid: string, ordinal: number): Promise<Sl
   const rows = Number(res.headers.get("X-Strata-Rows"));
   const cols = Number(res.headers.get("X-Strata-Cols"));
   const huCalibrated = res.headers.get("X-Strata-HU-Calibrated") === "true";
+  const inverted = res.headers.get("X-Strata-Inverted") === "true";
   const buf = await res.arrayBuffer();
   // Body is raw little-endian i16, row-major; DataView keeps byte order
   // explicit regardless of host endianness.
@@ -128,5 +131,5 @@ export async function fetchSlice(seriesUid: string, ordinal: number): Promise<Sl
   for (let i = 0; i < pixels.length; i++) {
     pixels[i] = view.getInt16(i * 2, true);
   }
-  return { rows, cols, huCalibrated, pixels };
+  return { rows, cols, huCalibrated, inverted, pixels };
 }
