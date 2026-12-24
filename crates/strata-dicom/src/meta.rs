@@ -20,6 +20,12 @@ pub struct SliceMeta {
     pub position: [f64; 3],
     pub orientation: [f64; 6],
     pub rescale: Option<(f64, f64)>,
+    /// The rescaled values are Hounsfield Units. A rescale alone does not say
+    /// so: MR and PET files carry one too, in other units.
+    pub hu_calibrated: bool,
+    /// MONOCHROME1: low stored values are meant to be displayed bright.
+    pub inverted: bool,
+    pub frames: u32,
     pub pixel_spacing: Option<(f64, f64)>,
     pub slice_thickness: Option<f64>,
     pub depth: f64,
@@ -47,8 +53,8 @@ impl SliceMeta {
         let obj = OpenFileOptions::new()
             .read_until(tags::PIXEL_DATA)
             .open_file(path)
-            .map_err(|_| DicomError::MissingTag {
-                tag: "DICOM file could not be opened".to_string(),
+            .map_err(|e| DicomError::Unreadable {
+                reason: e.to_string(),
                 file: path.to_path_buf(),
             })?;
 
@@ -62,8 +68,16 @@ impl SliceMeta {
         let series_uid = required(tags::SERIES_INSTANCE_UID, "SeriesInstanceUID")?
             .to_str()
             .unwrap_or_default()
-            .trim()
+            .trim_matches(['\0', ' '])
             .to_string();
+        // Files with a blank UID would otherwise all be stacked together as
+        // one series, whichever patient they came from.
+        if series_uid.is_empty() {
+            return Err(DicomError::MissingTag {
+                tag: "SeriesInstanceUID".to_string(),
+                file: path.to_path_buf(),
+            });
+        }
         let sop_uid = required(tags::SOP_INSTANCE_UID, "SOPInstanceUID")?
             .to_str()
             .unwrap_or_default()
@@ -75,6 +89,11 @@ impl SliceMeta {
         let cols = required(tags::COLUMNS, "Columns")?
             .to_int::<u16>()
             .unwrap_or_default();
+        if rows == 0 || cols == 0 {
+            return Err(DicomError::EmptyImage {
+                file: path.to_path_buf(),
+            });
+        }
 
         let position_raw = required(tags::IMAGE_POSITION_PATIENT, "ImagePositionPatient")?
             .to_str()
@@ -112,23 +131,41 @@ impl SliceMeta {
 
         // HU calibration is only meaningful when both tags are present;
         // never default a missing slope/intercept to an identity transform.
+        // A NaN, infinite or zero slope would flatten every pixel to one value,
+        // so it counts as missing too.
         let rescale = match (
             obj.element(tags::RESCALE_SLOPE).ok(),
             obj.element(tags::RESCALE_INTERCEPT).ok(),
         ) {
             (Some(slope), Some(intercept)) => match (slope.to_float64(), intercept.to_float64()) {
-                (Ok(s), Ok(i)) => Some((s, i)),
+                (Ok(s), Ok(i)) if s.is_finite() && s != 0.0 && i.is_finite() => Some((s, i)),
                 _ => None,
             },
             _ => None,
         };
+
+        // RescaleType names the unit. When it is absent, only CT is defined to
+        // be in Hounsfield Units.
+        let rescale_type = optional_string(&obj, tags::RESCALE_TYPE);
+        let hu_calibrated = rescale.is_some()
+            && match rescale_type.as_str() {
+                "" => modality == "CT",
+                unit => unit.starts_with("HU"),
+            };
+
+        let inverted = optional_string(&obj, tags::PHOTOMETRIC_INTERPRETATION) == "MONOCHROME1";
+        let frames = obj
+            .element(tags::NUMBER_OF_FRAMES)
+            .ok()
+            .and_then(|el| el.to_int::<u32>().ok())
+            .unwrap_or(1);
 
         let pixel_spacing = obj
             .element(tags::PIXEL_SPACING)
             .ok()
             .and_then(|el| el.to_str().ok())
             .map(|raw| parse_ds_multi(&raw))
-            .filter(|values| values.len() == 2 && values.iter().all(|v| v.is_finite()))
+            .filter(|values| values.len() == 2 && values.iter().all(|v| v.is_finite() && *v > 0.0))
             .map(|values| (values[0], values[1]));
 
         let slice_thickness = obj
@@ -152,6 +189,9 @@ impl SliceMeta {
             position,
             orientation,
             rescale,
+            hu_calibrated,
+            inverted,
+            frames,
             pixel_spacing,
             slice_thickness,
             depth,

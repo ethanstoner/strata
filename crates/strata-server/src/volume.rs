@@ -16,8 +16,13 @@ pub const MAX_LEVEL: u32 = 3;
 /// Refuses to serve a response body larger than this many bytes.
 pub const MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Bound on the number of `(series_uid, level)` entries kept in memory.
-const CACHE_BOUND: usize = 16;
+/// Largest full-resolution volume that will be assembled in memory, even when
+/// only a coarser level is asked for.
+const MAX_BASE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Total size of the volumes kept in memory. Counted in bytes because one
+/// large study's levels range from 1 MB to over 500 MB.
+const MEMORY_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// A fully-assembled volume at some pyramid level, ready to serve as raw
 /// little-endian i16, x fastest, then y, then z.
@@ -165,6 +170,13 @@ fn assemble_level0(detail: &SeriesDetail, paths: &[PathBuf]) -> anyhow::Result<V
     let spacing_z = detail.spacing_mm.unwrap_or(1.0);
 
     let slice_voxels = dim_x as usize * dim_y as usize;
+    let base_bytes = output_bytes(dim_x, dim_y, dim_z);
+    if base_bytes > MAX_BASE_BYTES {
+        anyhow::bail!(
+            "series is too large to assemble: {dim_x}x{dim_y}x{dim_z} is {} MB at full resolution",
+            base_bytes / (1024 * 1024)
+        );
+    }
     let mut data = vec![0i16; slice_voxels * dim_z as usize];
 
     data.par_chunks_mut(slice_voxels)
@@ -226,15 +238,21 @@ struct CacheInner {
 }
 
 /// In-memory cache of assembled volumes, keyed by `(series_uid, level)`,
-/// bounded to a small number of entries. Eviction is oldest-inserted-first,
-/// which is enough for a milestone that isn't a disk cache.
+/// bounded to a total size. Eviction is oldest-inserted-first; the newest
+/// entry always stays, even if it is over the bound alone.
 pub struct VolumeCache {
     inner: Mutex<CacheInner>,
+    max_bytes: u64,
 }
 
 impl VolumeCache {
     pub fn new() -> Self {
+        Self::with_max_bytes(MEMORY_CACHE_BYTES)
+    }
+
+    fn with_max_bytes(max_bytes: u64) -> Self {
         VolumeCache {
+            max_bytes,
             inner: Mutex::new(CacheInner {
                 map: HashMap::new(),
                 order: VecDeque::new(),
@@ -248,15 +266,16 @@ impl VolumeCache {
 
     fn insert(&self, key: CacheKey, volume: Arc<Volume>) {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.map.contains_key(&key) {
-            inner.order.push_back(key.clone());
-            while inner.order.len() > CACHE_BOUND {
-                if let Some(oldest) = inner.order.pop_front() {
-                    inner.map.remove(&oldest);
-                }
-            }
+        if inner.map.insert(key.clone(), volume).is_none() {
+            inner.order.push_back(key);
         }
-        inner.map.insert(key, volume);
+        let mut total: u64 = inner.map.values().map(|v| v.data.len() as u64 * 2).sum();
+        while total > self.max_bytes && inner.order.len() > 1 {
+            let Some(evicted) = inner.order.pop_front().and_then(|k| inner.map.remove(&k)) else {
+                break;
+            };
+            total -= evicted.data.len() as u64 * 2;
+        }
     }
 }
 
@@ -398,9 +417,11 @@ fn fetch_level(
             dim_x,
             dim_y,
             dim_z,
-            spacing_x: lower.spacing_x * 2.0,
-            spacing_y: lower.spacing_y * 2.0,
-            spacing_z: lower.spacing_z * 2.0,
+            // Not simply doubled: an odd dimension rounds up, and doubling
+            // would then make the patient slightly longer at every level.
+            spacing_x: lower.spacing_x * lower.dim_x as f64 / dim_x as f64,
+            spacing_y: lower.spacing_y * lower.dim_y as f64 / dim_y as f64,
+            spacing_z: lower.spacing_z * lower.dim_z as f64 / dim_z as f64,
             hu_calibrated: lower.hu_calibrated,
             data,
         })
@@ -525,5 +546,91 @@ mod tests {
             disk_cache.get("SERIES1", 1, 8, mtime).is_some(),
             "a servable level must be persisted"
         );
+    }
+
+    fn cube(dim: u32) -> Arc<Volume> {
+        Arc::new(Volume {
+            dim_x: dim,
+            dim_y: dim,
+            dim_z: dim,
+            spacing_x: 1.0,
+            spacing_y: 1.0,
+            spacing_z: 1.0,
+            hu_calibrated: true,
+            data: vec![0i16; (dim * dim * dim) as usize],
+        })
+    }
+
+    fn detail(side: u16, slice_count: u32) -> SeriesDetail {
+        SeriesDetail {
+            series_uid: "S".to_string(),
+            study_uid: String::new(),
+            patient_id: String::new(),
+            modality: "CT".to_string(),
+            rows: side,
+            cols: side,
+            series_description: None,
+            study_description: None,
+            slice_count,
+            is_volume: true,
+            hu_calibrated: true,
+            uniform_spacing: true,
+            spacing_mm: Some(1.0),
+            pixel_spacing: Some([1.0, 1.0]),
+            slice_thickness: None,
+            warnings: Vec::new(),
+            depths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn memory_cache_is_bounded_by_size_not_count() {
+        let key = |n: u32| (format!("S{n}"), 0);
+        let cache = VolumeCache::with_max_bytes(40); // two 2x2x2 volumes and a bit
+        for n in 0..3 {
+            cache.insert(key(n), cube(2));
+        }
+        assert!(cache.get(&key(0)).is_none(), "oldest must be evicted");
+        assert!(cache.get(&key(1)).is_some() && cache.get(&key(2)).is_some());
+
+        // Over budget alone: kept, since it is what is being looked at now.
+        cache.insert(key(3), cube(4));
+        assert!(cache.get(&key(3)).is_some());
+        assert!(cache.get(&key(1)).is_none() && cache.get(&key(2)).is_none());
+    }
+
+    /// 5 slices round up to 3 at level 1. Doubling the 1 mm spacing would call
+    /// that 6 mm of patient; the stack is 5 mm at every level.
+    #[test]
+    fn levels_keep_the_physical_size_of_the_volume() {
+        let dir = tempdir().unwrap();
+        let disk = DiskCache::new(dir.path().to_path_buf(), u64::MAX).unwrap();
+        let cache = VolumeCache::new();
+        cache.insert(("S".to_string(), 0), cube(5));
+        let index: SharedIndex =
+            Arc::new(Mutex::new(crate::index::Index::open_in_memory().unwrap()));
+        let detail = detail(5, 5);
+        let (vol, _) = fetch_level(
+            &index,
+            &cache,
+            &disk,
+            "S",
+            2,
+            &detail,
+            &[],
+            5,
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(vol.dim_z, 2);
+        assert!((vol.spacing_z * 2.0 - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn absurdly_large_series_is_refused_before_allocating() {
+        let detail = detail(u16::MAX, 30);
+        let paths = vec![PathBuf::from("missing.dcm"); 30];
+        let err = assemble_level0(&detail, &paths).expect_err("must be refused");
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 }

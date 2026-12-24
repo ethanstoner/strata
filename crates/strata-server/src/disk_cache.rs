@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use crate::volume::Volume;
 
-const MAGIC: [u8; 4] = *b"SVC1";
+const MAGIC: [u8; 4] = *b"SVC2";
 
 /// Default `--max-cache-bytes`. 2 GiB comfortably fits several large
 /// studies' *servable* pyramids (level 0 is never persisted, so a study
@@ -276,8 +276,11 @@ impl DiskCache {
             return Ok(None); // bad magic
         };
 
-        let expected_total = HEADER_LEN as u64 + header.data_len * 2;
-        if file_len != expected_total {
+        let voxels = [header.dim_x, header.dim_y, header.dim_z]
+            .iter()
+            .try_fold(1u64, |n, &d| n.checked_mul(d.into()));
+        let payload = voxels.and_then(|n| n.checked_mul(2));
+        if voxels != Some(header.data_len) || payload != Some(file_len - HEADER_LEN as u64) {
             return Ok(None); // truncated or padded — never trust a length mismatch
         }
 

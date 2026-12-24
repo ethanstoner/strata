@@ -38,6 +38,8 @@ pub struct FixtureSlice {
     /// Element keyword (e.g. "ImageOrientationPatient") to leave off the
     /// written file entirely, so tests can exercise MissingTag paths.
     pub omit_tag: Option<&'static str>,
+    /// Last-minute edits to the object, for tags without a field of their own.
+    pub patch: Option<fn(&mut InMemDicomObject)>,
 }
 
 impl Default for FixtureSlice {
@@ -55,6 +57,7 @@ impl Default for FixtureSlice {
             series_description: "FIXTURE-SERIES-DESCRIPTION".to_string(),
             study_description: "FIXTURE-STUDY-DESCRIPTION".to_string(),
             omit_tag: None,
+            patch: None,
         }
     }
 }
@@ -236,6 +239,10 @@ fn write_named(dir: &Path, s: &FixtureSlice, filename: Option<&str>) -> PathBuf 
         VR::OW,
         PrimitiveValue::U16(pixels.into()),
     );
+
+    if let Some(patch) = s.patch {
+        patch(&mut obj);
+    }
 
     let meta = FileMetaTableBuilder::new()
         .media_storage_sop_class_uid(SOP_CLASS_CT_IMAGE_STORAGE)

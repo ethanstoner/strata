@@ -27,6 +27,9 @@ fn make_slice(ordinal: i32, depth: f64) -> SliceMeta {
         position: [0.0, 0.0, depth],
         orientation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         rescale: Some((1.0, -1024.0)),
+        hu_calibrated: true,
+        inverted: false,
+        frames: 1,
         pixel_spacing: Some((0.5, 0.5)),
         slice_thickness: Some(1.0),
         depth,
@@ -200,6 +203,29 @@ async fn non_integer_level_returns_400() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// A series the scanner refused to call a volume must not be served as one.
+#[tokio::test]
+async fn incoherent_series_has_no_volume() {
+    let mut manifest = make_manifest();
+    manifest.is_volume = false;
+
+    let response = app_with(&[manifest])
+        .oneshot(
+            Request::builder()
+                .uri("/api/series/SERIES1/volume?level=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("coherent volume"));
 }
 
 // ---------------------------------------------------------------------

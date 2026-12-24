@@ -181,6 +181,10 @@ async fn get_slice(
         "x-strata-hu-calibrated",
         HeaderValue::from_static(if slice.hu_calibrated { "true" } else { "false" }),
     );
+    headers.insert(
+        "x-strata-inverted",
+        HeaderValue::from_static(if slice.inverted { "true" } else { "false" }),
+    );
 
     Ok((StatusCode::OK, headers, bytes).into_response())
 }
@@ -210,6 +214,15 @@ async fn get_volume(
     let Some(detail) = detail else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
+
+    if !detail.is_volume {
+        let reason = if detail.slice_count < 2 {
+            "this series has a single slice, so there is no volume to show"
+        } else {
+            "these slices do not form a coherent volume; see the scan warnings"
+        };
+        return Ok((StatusCode::UNPROCESSABLE_ENTITY, reason).into_response());
+    }
 
     // Reject before touching disk: an absurd level on a large series
     // shouldn't cost a single decode.

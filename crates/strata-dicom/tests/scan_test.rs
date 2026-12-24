@@ -419,15 +419,18 @@ fn non_dicom_files_are_skipped_silently() {
 #[test]
 fn parses_dicom_without_a_128_byte_preamble() {
     let dir = tempfile::tempdir().unwrap();
-    let normal_path = common::write_slice(
-        dir.path(),
-        &common::FixtureSlice {
-            position: [0.0, 0.0, 0.0],
-            ..Default::default()
-        },
-    );
+    let [_, to_strip] = [0.0, 5.0].map(|z| {
+        common::write_slice(
+            dir.path(),
+            &common::FixtureSlice {
+                position: [0.0, 0.0, z],
+                ..Default::default()
+            },
+        )
+    });
 
-    let bytes = std::fs::read(&normal_path).expect("fixture file must be readable");
+    let bytes = std::fs::read(&to_strip).expect("fixture file must be readable");
+    std::fs::remove_file(&to_strip).expect("must remove the original of the stripped fixture");
     let dicm_offset = bytes
         .windows(4)
         .position(|w| w == b"DICM")
@@ -648,5 +651,152 @@ fn two_series_same_patient_are_distinguishable_by_description() {
     assert_eq!(
         manifest_b.series_description,
         Some("Chest Routine #2".to_string())
+    );
+}
+
+/// Scans a stack of slices along z, all in one series, and returns the series.
+fn scan_stack(slices: Vec<common::FixtureSlice>) -> strata_dicom::series::SeriesManifest {
+    let dir = tempfile::tempdir().unwrap();
+    for slice in &slices {
+        common::write_slice(dir.path(), slice);
+    }
+    let mut result = scan_directory(dir.path()).expect("scan must succeed");
+    assert_eq!(result.series.len(), 1, "warnings: {:?}", result.warnings);
+    result.series.remove(0)
+}
+
+fn slice_at(z: f64) -> common::FixtureSlice {
+    common::FixtureSlice {
+        position: [0.0, 0.0, z],
+        ..Default::default()
+    }
+}
+
+fn has_warning(series: &strata_dicom::series::SeriesManifest, text: &str) -> bool {
+    series.warnings.iter().any(|w| w.contains(text))
+}
+
+/// Two contrast phases exported under one SeriesInstanceUID: every position
+/// appears twice, so a volume would alternate between the phases.
+#[test]
+fn repeated_slice_positions_are_not_a_volume() {
+    let series = scan_stack([0.0, 0.0, 5.0, 5.0].map(slice_at).into());
+    assert!(!series.is_volume);
+    assert!(
+        has_warning(&series, "same position"),
+        "{:?}",
+        series.warnings
+    );
+}
+
+#[test]
+fn mismatched_dimensions_are_not_a_volume() {
+    // 32x64 and 64x32 hold the same number of pixels, so a size check on the
+    // decoded data alone would let them through and scramble the image.
+    let mut slices: Vec<_> = [0.0, 5.0].map(slice_at).into();
+    (slices[0].rows, slices[0].cols) = (32, 64);
+    (slices[1].rows, slices[1].cols) = (64, 32);
+    assert!(!scan_stack(slices).is_volume);
+}
+
+#[test]
+fn slices_from_two_patients_are_not_a_volume() {
+    let mut slices: Vec<_> = [0.0, 5.0].map(slice_at).into();
+    slices[1].patient_id = "SOMEONE-ELSE".to_string();
+    let series = scan_stack(slices);
+    assert!(!series.is_volume);
+    assert!(has_warning(&series, "PatientID"), "{:?}", series.warnings);
+}
+
+#[test]
+fn a_missing_slice_is_reported() {
+    let series = scan_stack([0.0, 5.0, 10.0, 20.0, 25.0].map(slice_at).into());
+    assert!(series.is_volume);
+    assert!(
+        has_warning(&series, "uneven slice spacing"),
+        "{:?}",
+        series.warnings
+    );
+}
+
+#[test]
+fn gantry_tilt_is_reported() {
+    let (sin, cos) = 20f64.to_radians().sin_cos();
+    let tilted = |z| common::FixtureSlice {
+        orientation: [1.0, 0.0, 0.0, 0.0, cos, -sin],
+        ..slice_at(z)
+    };
+    let series = scan_stack([0.0, 5.0, 10.0].map(tilted).into());
+    assert!(has_warning(&series, "gantry tilt"), "{:?}", series.warnings);
+}
+
+#[test]
+fn unusable_rescale_values_are_not_calibration() {
+    for bad in [(f64::NAN, 0.0), (1.0, f64::INFINITY), (0.0, 0.0)] {
+        let series = scan_stack(vec![common::FixtureSlice {
+            rescale: Some(bad),
+            ..Default::default()
+        }]);
+        assert_eq!(series.slices[0].rescale, None, "rescale {bad:?}");
+        assert!(!series.hu_calibrated, "rescale {bad:?}");
+    }
+}
+
+fn put_text(obj: &mut dicom::object::InMemDicomObject, tag: dicom::core::Tag, text: &str) {
+    obj.put(dicom::core::DataElement::new(
+        tag,
+        dicom::core::VR::CS,
+        dicom::core::PrimitiveValue::from(text),
+    ));
+}
+
+/// MR and PET files have a RescaleSlope too, but not into Hounsfield Units.
+#[test]
+fn a_rescale_is_only_hounsfield_when_the_file_says_so() {
+    use dicom::dictionary_std::tags;
+    type Patch = fn(&mut dicom::object::InMemDicomObject);
+    let cases: [(Patch, bool); 4] = [
+        (|_| {}, true),
+        (|o| put_text(o, tags::MODALITY, "MR"), false),
+        (|o| put_text(o, tags::RESCALE_TYPE, "US"), false),
+        (|o| put_text(o, tags::RESCALE_TYPE, "HU"), true),
+    ];
+    for (i, (patch, expected)) in cases.into_iter().enumerate() {
+        let series = scan_stack(vec![common::FixtureSlice {
+            patch: Some(patch),
+            ..Default::default()
+        }]);
+        assert_eq!(series.hu_calibrated, expected, "case {i}");
+        assert!(series.slices[0].rescale.is_some(), "case {i}");
+    }
+}
+
+#[test]
+fn files_without_a_series_or_with_no_pixels_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    for slice in [
+        common::FixtureSlice {
+            series_uid: String::new(),
+            ..Default::default()
+        },
+        common::FixtureSlice {
+            rows: 0,
+            ..Default::default()
+        },
+    ] {
+        common::write_slice(dir.path(), &slice);
+    }
+    let result = scan_directory(dir.path()).expect("scan must succeed");
+    assert!(result.series.is_empty());
+    assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+}
+
+#[test]
+fn a_missing_data_directory_is_reported() {
+    let result = scan_directory(std::path::Path::new("no/such/folder")).expect("scan must succeed");
+    assert!(
+        result.warnings.iter().any(|w| w.contains("folder")),
+        "{:?}",
+        result.warnings
     );
 }

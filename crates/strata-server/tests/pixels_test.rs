@@ -54,6 +54,18 @@ fn write_slice(
     pixels: &[u16],
     rescale: Option<(f64, f64)>,
 ) -> PathBuf {
+    write_patched_slice(dir, rows, cols, pixels, rescale, |_| {})
+}
+
+/// Same, with `patch` applied to the object just before it is written.
+fn write_patched_slice(
+    dir: &Path,
+    rows: u16,
+    cols: u16,
+    pixels: &[u16],
+    rescale: Option<(f64, f64)>,
+    patch: impl FnOnce(&mut InMemDicomObject),
+) -> PathBuf {
     let mut obj = InMemDicomObject::new_empty();
 
     put(
@@ -141,6 +153,8 @@ fn write_slice(
         PrimitiveValue::U16(pixels.to_vec().into()),
     );
 
+    patch(&mut obj);
+
     let meta = FileMetaTableBuilder::new()
         .media_storage_sop_class_uid(SOP_CLASS_CT_IMAGE_STORAGE)
         .media_storage_sop_instance_uid("1.2.826.0.1.3680043.8.498.9.1")
@@ -183,13 +197,97 @@ fn missing_rescale_serves_raw_values_and_reports_uncalibrated() {
     assert_eq!(decoded.data, vec![0, 1024, 2024]);
 }
 
+fn put_u16(obj: &mut InMemDicomObject, tag: Tag, value: u16) {
+    put(obj, tag, VR::US, PrimitiveValue::from(value));
+}
+
+/// 12-bit signed samples in 16-bit words, with overlay bits left in the unused
+/// top four. The sign is bit 11, and the overlay is not part of the value.
+#[test]
+fn reads_only_the_stored_bits_of_a_signed_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected = [-1000i16, -1, 0, 1000, -2048, 2047];
+    for overlay in [0u16, 0xA000] {
+        let raw = expected.map(|v| (v as u16 & 0x0FFF) | overlay);
+        let path = write_patched_slice(dir.path(), 1, 6, &raw, Some((1.0, 0.0)), |obj| {
+            put_u16(obj, tags::BITS_STORED, 12);
+            put_u16(obj, tags::HIGH_BIT, 11);
+            put_u16(obj, tags::PIXEL_REPRESENTATION, 1);
+        });
+        assert_eq!(decode_slice(&path).unwrap().data, expected);
+    }
+}
+
+#[test]
+fn reads_sixteen_bit_signed_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = [-1024i16, -1, 0, i16::MAX].map(|v| v as u16);
+    let path = write_patched_slice(dir.path(), 1, 4, &raw, Some((1.0, 0.0)), |obj| {
+        put_u16(obj, tags::PIXEL_REPRESENTATION, 1);
+    });
+    assert_eq!(decode_slice(&path).unwrap().data, [-1024, -1, 0, i16::MAX]);
+}
+
+#[test]
+fn monochrome1_is_flagged_and_keeps_its_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_patched_slice(dir.path(), 1, 2, &[0, 100], None, |obj| {
+        put(
+            obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            text_value("MONOCHROME1"),
+        );
+    });
+    let decoded = decode_slice(&path).unwrap();
+    assert!(decoded.inverted);
+    assert_eq!(decoded.data, [0, 100]);
+
+    let path = write_slice(dir.path(), 1, 2, &[0, 100], None);
+    assert!(!decode_slice(&path).unwrap().inverted);
+}
+
+#[test]
+fn colour_images_are_refused_rather_than_shown_as_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_patched_slice(dir.path(), 1, 2, &[1, 2, 3, 4, 5, 6], None, |obj| {
+        put_u16(obj, tags::SAMPLES_PER_PIXEL, 3);
+        put_u16(obj, tags::PLANAR_CONFIGURATION, 0);
+        put(
+            obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            text_value("RGB "),
+        );
+    });
+    let err = decode_slice(&path).expect_err("colour must be refused");
+    assert!(matches!(err, DicomError::ColourImage { samples: 3, .. }));
+}
+
+#[test]
+fn header_claiming_a_huge_image_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_slice(dir.path(), u16::MAX, u16::MAX, &[0, 1], None);
+    let err = decode_slice(&path).expect_err("must be refused");
+    assert!(matches!(err, DicomError::OversizedImage { .. }));
+}
+
+/// Cuts a valid file at every length: each must decode or fail, never panic.
+#[test]
+fn truncated_files_fail_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_slice(dir.path(), 4, 4, &[7; 16], Some((1.0, -1024.0)));
+    let bytes = std::fs::read(&path).unwrap();
+    for len in 0..bytes.len() {
+        std::fs::write(&path, &bytes[..len]).unwrap();
+        assert!(decode_slice(&path).is_err(), "cut at {len}");
+    }
+}
+
 #[test]
 fn nonexistent_file_is_a_dicom_error_not_a_panic() {
     let err = decode_slice(Path::new("/no/such/file.dcm")).expect_err("must fail");
-    assert!(matches!(
-        err,
-        DicomError::MissingTag { .. } | DicomError::UnsupportedTransferSyntax { .. }
-    ));
+    assert!(matches!(err, DicomError::Unreadable { .. }));
 }
 
 fn sample_dir() -> PathBuf {

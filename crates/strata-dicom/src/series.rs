@@ -50,9 +50,35 @@ impl SeriesManifest {
         let first_orientation = first.orientation;
 
         let mut warnings = Vec::new();
-        if slices.iter().any(|s| s.rows != rows || s.cols != cols) {
+        let same_size = slices.iter().all(|s| s.rows == rows && s.cols == cols);
+        if !same_size {
             warnings.push(format!(
                 "series {series_uid} contains slices with mismatched rows/cols; cannot form a coherent volume"
+            ));
+        }
+        let one_patient = slices.iter().all(|s| s.patient_id == patient_id);
+        if !one_patient {
+            warnings.push(format!(
+                "series {series_uid} contains slices with different PatientID values; \
+                 this is not a coherent volume"
+            ));
+        }
+        if slices.iter().any(|s| s.frames > 1) {
+            warnings.push(format!(
+                "series {series_uid} contains multi-frame files; only the first frame of each is shown"
+            ));
+        }
+        if slices
+            .iter()
+            .any(|s| !spacing_matches(s.pixel_spacing, slices[0].pixel_spacing))
+        {
+            warnings.push(format!(
+                "series {series_uid} contains slices with mismatched PixelSpacing; using the first"
+            ));
+        }
+        if slices[0].pixel_spacing.is_none() {
+            warnings.push(format!(
+                "series {series_uid} has no usable PixelSpacing; proportions are not to scale"
             ));
         }
         if slices
@@ -81,12 +107,41 @@ impl SeriesManifest {
             ));
         }
 
-        let hu_calibrated = slices.iter().all(|s| s.rescale.is_some());
+        let (spacing_mm, uniform_spacing) = spacing_stats(&slices);
+
+        // Several images at one position means several stacks in one series
+        // (contrast phases, echoes) or duplicated files. Interleaved, they make
+        // a volume that alternates between them.
+        let positions_distinct = slices
+            .windows(2)
+            .all(|pair| pair[1].depth - pair[0].depth > MIN_SLICE_GAP_MM);
+        if orientations_agree && !positions_distinct {
+            warnings.push(format!(
+                "series {series_uid} contains several slices at the same position \
+                 (repeated files, or more than one phase or echo); this is not a coherent volume"
+            ));
+        } else if orientations_agree && !uniform_spacing {
+            warnings.push(format!(
+                "series {series_uid} has uneven slice spacing (slices may be missing); \
+                 the volume view draws them evenly spaced, so its proportions are wrong"
+            ));
+        }
+        if orientations_agree && is_sheared(&slices) {
+            warnings.push(format!(
+                "series {series_uid} is not stacked along its slice normal (gantry tilt); \
+                 the volume view does not correct for this and looks sheared"
+            ));
+        }
+
+        let hu_calibrated = slices.iter().all(|s| s.hu_calibrated);
         // A series whose slices face different directions has no single stacking
         // axis, so it is a pile of images rather than a volume, however many of
         // them there are.
-        let is_volume = slices.len() > 1 && orientations_agree;
-        let (spacing_mm, uniform_spacing) = spacing_stats(&slices);
+        let is_volume = slices.len() > 1
+            && orientations_agree
+            && positions_distinct
+            && same_size
+            && one_patient;
 
         SeriesManifest {
             series_uid,
@@ -116,6 +171,30 @@ impl SeriesManifest {
 /// stays well inside it; a localizer sweep does not.
 fn orientations_match(a: &[f64; 6], b: &[f64; 6]) -> bool {
     a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= 1e-6)
+}
+
+/// Two slices closer than this are at the same position. Real slice intervals
+/// are tens of times larger; DS strings are rounded well below it.
+const MIN_SLICE_GAP_MM: f64 = 1e-3;
+
+fn spacing_matches(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a.0 - b.0).abs() <= b.0 * 1e-3 && (a.1 - b.1).abs() <= b.1 * 1e-3,
+        (a, b) => a == b,
+    }
+}
+
+/// Whether the slices slide sideways as they stack, by more than one degree.
+/// The volume is assembled as a straight box, which assumes they do not.
+/// Expects slices sorted by depth and sharing one orientation.
+fn is_sheared(slices: &[SliceMeta]) -> bool {
+    let (first, last) = (&slices[0], &slices[slices.len() - 1]);
+    let along = last.depth - first.depth;
+    let total_sq: f64 = (0..3)
+        .map(|i| (last.position[i] - first.position[i]).powi(2))
+        .sum();
+    let sideways = (total_sq - along * along).max(0.0).sqrt();
+    along > MIN_SLICE_GAP_MM && sideways > along * 1f64.to_radians().tan()
 }
 
 /// Median of consecutive depth deltas, and whether every delta is within 1%

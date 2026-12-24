@@ -29,6 +29,9 @@ fn make_slice(ordinal: i32, depth: f64, hu_calibrated: bool) -> SliceMeta {
         } else {
             None
         },
+        hu_calibrated,
+        inverted: false,
+        frames: 1,
         pixel_spacing: Some((0.7, 0.7)),
         slice_thickness: Some(5.0),
         depth,

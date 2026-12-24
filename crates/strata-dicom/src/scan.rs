@@ -43,7 +43,15 @@ pub fn scan_directory(root: &Path) -> Result<ScanResult, DicomError> {
     let mut by_series: BTreeMap<String, Vec<SliceMeta>> = BTreeMap::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(root) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // A mistyped --data-dir lands here too, so it must not be silent.
+            Err(err) => {
+                warnings.push(err.to_string());
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
