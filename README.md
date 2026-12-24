@@ -26,6 +26,8 @@ resolution in the browser. Bone transfer function, 180 HU threshold.*
 
 **Rust · axum · SQLite · rayon · dicom-rs · TypeScript · WebGL2 · Vite**
 
+Built with AI assistance.
+
 ---
 
 ## Overview
