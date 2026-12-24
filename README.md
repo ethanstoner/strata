@@ -3,9 +3,9 @@
 [![CI](https://github.com/ethanstoner/strata/actions/workflows/ci.yml/badge.svg)](https://github.com/ethanstoner/strata/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**A DICOM viewer in one Rust binary: point it at a folder of CT or MRI files
-and browse the study in your browser, in 2D or GPU volume rendering, with no
-server to stand up and no import step.**
+**A DICOM viewer served by one small Rust program: point it at a folder of CT or
+MRI files and browse the study in your browser, in 2D or GPU volume rendering,
+with no PACS to stand up and no import step.**
 
 ![strata rendering a chest CT in 3D](docs/images/hero.png)
 
@@ -21,7 +21,7 @@ resolution in the browser. Bone transfer function, 180 HU threshold.*
 - A four-level volume pyramid lets a modest laptop load **1 MB instead of
   64 MB** of the same study; the 513 MB full-resolution volume is refused
   cleanly instead of crashing the GPU
-- **129 automated tests** (69 Rust, 60 TypeScript) on generated malformed
+- **161 automated tests** (90 Rust, 71 TypeScript) on generated malformed
   DICOM fixtures, plus 7 that run against real public studies
 
 **Rust · axum · SQLite · rayon · dicom-rs · TypeScript · WebGL2 · Vite**
@@ -36,8 +36,8 @@ There is a real gap between *having* DICOM files and *looking* at them.
 
 | | what it costs you |
 | --- | --- |
-| OHIF, the mature open-source viewer | requires Orthanc or another DICOMweb server, plus ingesting every study into it first |
-| 3D Slicer, Horos, other desktop viewers | multi-gigabyte install, per machine, nothing you can share |
+| OHIF, the mature open-source viewer | built around Orthanc or another DICOMweb server that every study is ingested into first; it can open local files, but you load them into the browser again each session |
+| 3D Slicer, Horos, other desktop viewers | a full desktop application to install and learn on every machine |
 | Python and matplotlib | slice thumbnails, not a viewer: no windowing, no 3D, no scrolling |
 
 Researchers, students, and ML engineers working with public imaging datasets
@@ -99,19 +99,27 @@ ways a program can be confidently, silently wrong.
   volume that renders perfectly and shows anatomy that does not exist. A
   series whose slices face different directions (a swept-in localizer, a
   multi-group MR acquisition) has no stacking axis, so it is flagged with a
-  warning and not treated as a volume.
+  warning and the volume view refuses it. The same goes for two contrast
+  phases stored at the same positions. Missing slices and gantry tilt get a
+  warning.
 - **Rejected non-finite values at the parse boundary.** `ImagePositionPatient`
   is a decimal *string*, and `"nan"` parses to a valid `f64`. A NaN sort key
   misplaces exactly one slice while every other slice sorts correctly. An
   early `slice_normal` guard of `magnitude < 1e-9` failed open on NaN, because
   `NaN < x` is `false` in IEEE-754.
+- **Decoded pixels by the stored bits, not the word size.** A 12-bit signed
+  sample in a 16-bit word has its sign at bit 11, and older files keep overlay
+  graphics in the spare bits above it. `dicom-pixeldata` returns the raw word
+  when no lookup table is applied, which turns -1000 HU into 3096, so strata
+  masks and sign-extends it.
 - **Never fabricated Hounsfield calibration.** `dicom-pixeldata`'s rescale
   accessor silently substitutes an identity slope and intercept when the tags
   are missing. strata reads tag presence directly, so an uncalibrated series
   reaches the UI as `hu_calibrated: false` instead of being presented as HU.
+  So does an MR or PET series, whose rescale is into other units.
 - **Parallelised slice decode: 5.1 s to 1.07 s** for a cold 64 MB pyramid
-  level of the 1,026-slice study. Slices decode across cores with rayon into
-  ordinal-indexed chunks, never a shared buffer, because slice order is the
+  level of the 1,026-slice study. Slices decode across cores with rayon, each
+  into the chunk of the volume its position owns, because slice order is the
   one invariant that must not be disturbed. A test checks the parallel output
   is byte-identical to a sequential decode.
 - **Measured before cascading the pyramid.** Building level 2 from level 1
@@ -125,7 +133,11 @@ ways a program can be confidently, silently wrong.
   byte budget.
 - **Kept per-file failures local.** A corrupt file becomes a warning naming
   the file, not a failed scan, so one bad file does not cost the rest of the
-  archive.
+  archive. A header that lies about its size is refused before any memory is
+  reserved for it.
+- **Closed the browser route to local patient data.** Listening on localhost
+  does not stop a web page that points its own domain at 127.0.0.1 (DNS
+  rebinding). strata refuses any request whose `Host` is not this machine.
 
 ### Measured performance
 
@@ -151,7 +163,8 @@ that is already bounded.
 
 ## Getting Started
 
-Requires Rust and Node 20+.
+Requires a recent stable Rust (tested with 1.100) and Node 20+. Run the server
+from the repository root: it serves the UI from `web/dist`.
 
 ```bash
 git clone https://github.com/ethanstoner/strata && cd strata
@@ -169,14 +182,15 @@ TCIA archive; `--size large` gets a ~500-slice study that exercises the pyramid.
 ## Testing
 
 ```bash
-cargo test --workspace       # 69 pass; 7 more need real data (below)
-cd web && npm test           # 60 pass
+cargo test --workspace       # 90 pass; 7 more need real data (below)
+cd web && npm test           # 71 pass
 ```
 
 DICOM fixtures are valid files generated at test time rather than committed
 binaries, so each test declares exactly the malformation it needs: shuffled
 instance numbers, absent tags, missing preamble, non-finite positions, mixed
-slice orientations, two series interleaved in one directory.
+slice orientations, two series interleaved in one directory, a file cut off at
+every possible byte.
 
 Tests needing real imaging data are marked `#[ignore]`. Six run against the
 default sample; `level2_cascade_error_vs_direct_from_level0` needs the
@@ -194,6 +208,18 @@ cargo test --workspace -- --ignored --nocapture
 - **Full resolution is not servable for large studies.** Level 0 of the
   1,026-slice study is 513 MB, past both the response guard and practical GPU
   3D texture limits. The pyramid is mandatory, not an optimisation.
+- **Not every DICOM file opens.** Uncompressed, deflated, RLE and lossless JPEG
+  files were checked against pydicom on a real slice and match exactly. JPEG
+  2000, JPEG-LS and colour images are not supported and show an error. Of a
+  multi-frame file only the first frame is shown, and enhanced CT/MR files,
+  which keep their geometry per frame, are skipped with a warning.
+- **Pixels travel as `int16`.** Rescaled values are rounded to whole numbers,
+  and anything outside -32768 to 32767 is clipped. That covers CT, but not
+  every PET or 16-bit MR file.
+- **The window stored in the file is not used.** CT opens in the soft-tissue
+  window, anything else in the full range of its first slice.
+- **No left/right or head/foot labels**, and gantry tilt is reported but not
+  corrected in 3D.
 - **The scanner table renders as anatomy.** Its ribbed core is dense enough to
   pass a bone threshold. That is faithful rendering of real data; clinical
   workstations remove the table, and strata does not.
@@ -214,7 +240,9 @@ cargo test --workspace -- --ignored --nocapture
   script or a repeatable `curl` run.
 - **The dangerous bugs here don't crash.** A wrong slice order, a NaN that
   slips past a `<` guard, and a library quietly defaulting a missing rescale
-  all produce images that look right. The fix each time was to make the
+  all produce images that look right. So did the first 3D camera, which drew a
+  mirror image: the patient's left and right were swapped, and only a test
+  object shaped like the letter F made it visible. The fix each time was to make the
   invariant explicit at the boundary and write a fixture that breaks it,
   including one where orientation had been parsed for every slice and never
   checked.
